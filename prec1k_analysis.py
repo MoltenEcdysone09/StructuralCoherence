@@ -1,14 +1,19 @@
 import os
+import gzip
+import json
 import pandas as pd
 import numpy as np
 from scipy import stats
-from sklearn.metrics import classification_report
+from sklearn.metrics import classification_report, roc_auc_score, roc_curve
+import matplotlib
 import matplotlib.pyplot as plt
 import seaborn as sns
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import Normalize
+from matplotlib.patches import Patch
 from pathlib import Path
+import networkx as nx
 
 # =====================================================================
 # 1. STYLE & DESIGN PARAMETERS (Nord Theme)
@@ -102,10 +107,23 @@ def load_and_preprocess_data(data_dir, cmat_parquet_path):
     """
     # Load expression expression datasets
     M = pd.read_csv(os.path.join(data_dir, "M.csv"), index_col=0)
-    thresholds = pd.read_csv(
-        os.path.join(data_dir, "e_coli_modulome_thresholds.csv"),
-        index_col="imodulon_name",
-    )
+    # iModulon-specific gene weight thresholds published with PRECISE-1K
+    # (same decomposition as M.csv and A.csv)
+    with gzip.open(
+        os.path.join(
+            data_dir,
+            "SBRG-precise1k-71e1157",
+            "data",
+            "precise1k",
+            "precise1k.json.gz",
+        ),
+        "rt",
+    ) as fh:
+        p1k_thresholds = json.load(fh)["thresholds"]
+    if isinstance(p1k_thresholds, str):
+        p1k_thresholds = json.loads(p1k_thresholds)
+    thresholds = pd.DataFrame({"threshold": pd.Series(p1k_thresholds, dtype=float)})
+    thresholds.index.name = "imodulon_name"
     trn = pd.read_csv(os.path.join(data_dir, "e_coli_modulome_trn.csv"))
     metadata = pd.read_csv(os.path.join(data_dir, "metadata.csv"), index_col=0)
     imodulon_table = pd.read_csv(
@@ -135,8 +153,10 @@ def load_and_preprocess_data(data_dir, cmat_parquet_path):
     print(f"Selected Samples: {len(selected_samples)} (WT/Non-Evolved)")
 
     # Execute functional module layout filtering
-    if "Category" in imodulon_table.columns:
-        non_genomic = imodulon_table[imodulon_table["Category"] != "Genomic"].index
+    if "enrichment_category" in imodulon_table.columns:
+        non_genomic = imodulon_table[
+            imodulon_table["enrichment_category"] != "Genomic"
+        ].index
         candidate_modules = [m for m in non_genomic if m in M.columns]
     else:
         candidate_modules = M.columns.tolist()
@@ -268,8 +288,11 @@ def analyze_module_coherence_undirected(
     - Both directions are NaN: Removed from comparison.
     - One direction is NaN, the other is negative: Antagonistic.
     - One direction is NaN, the other is positive: Cooperative.
-    - Signs mismatch between directions: Antagonistic.
-    - Signs match between directions: Cooperative.
+    - Both directions positive: Cooperative.
+    - Signs mismatch, or both directions negative (mutual repression): Antagonistic.
+
+    The coherence-derived sign is the prediction; the sign of the iModulon
+    weight product is the empirical reference.
     """
     if verbose:
         print(f"Processing: {target_mod}...", end=" ")
@@ -329,19 +352,20 @@ def analyze_module_coherence_undirected(
             print("Skipped (No valid undirected pairs after NaN filtering).")
         return None
 
-    # Strategy Rule: Determine ground truth sign consensus
-    def determine_actual_coherence(row):
+    # Strategy Rule: Determine the predicted sign from coherence
+    def determine_coherence_sign(row):
         val1, val2 = row["v1"], row["v2"]
         if np.isnan(val1):
             return val2 > 0  # Cooperative if positive, antagonistic if negative
         if np.isnan(val2):
             return val1 > 0  # Cooperative if positive, antagonistic if negative
 
-        # Signs match -> Cooperative (True), Signs mismatch -> Antagonistic (False)
-        return (val1 > 0) == (val2 > 0)
+        # Both positive -> Cooperative (True)
+        # Signs mismatch or both negative (mutual repression) -> Antagonistic (False)
+        return (val1 > 0) and (val2 > 0)
 
-    undirected_df["Actual_Pos"] = undirected_df.apply(
-        determine_actual_coherence, axis=1
+    undirected_df["Predicted_Pos"] = undirected_df.apply(
+        determine_coherence_sign, axis=1
     )
 
     # Map module weights to the gene pairs
@@ -352,8 +376,8 @@ def analyze_module_coherence_undirected(
         undirected_df["Weight_1"] * undirected_df["Weight_2"]
     )
 
-    # Formulate binary predictions based on weight product sign
-    undirected_df["Predicted_Pos"] = undirected_df["Weight_Product"] > 0
+    # Empirical reference sign from the iModulon weight product
+    undirected_df["Actual_Pos"] = undirected_df["Weight_Product"] > 0
 
     # Create composite representative values for rank correlation
     undirected_df["CohVal_Rep"] = undirected_df["v1"].fillna(undirected_df["v2"])
@@ -415,6 +439,143 @@ def run_precision_recall_analysis(
     results_df = pd.DataFrame(results_list)
     print(f"\nAnalysis Complete. Successfully analyzed {len(results_df)} modules.")
     return results_df
+
+
+# =====================================================================
+# 3b. DIRECT-LINK COMPARISON: COHERENCE VS ADJACENCY
+# =====================================================================
+
+
+def load_signed_adjacency(topo_path):
+    """Reads a .topo file into a signed adjacency DataFrame (source rows, target columns; 1 activation, -1 inhibition)."""
+    topo_path = Path(topo_path)
+    with topo_path.open("r") as fh:
+        first_line = fh.readline()
+    delimiter = "," if "," in first_line else r"\s+"
+    topo_df = pd.read_csv(topo_path, sep=delimiter).replace({2: -1})
+    graph = nx.from_pandas_edgelist(
+        topo_df, source="Source", target="Target", edge_attr="Type", create_using=nx.DiGraph
+    )
+    nodes = list(graph.nodes())
+    return pd.DataFrame(
+        nx.to_numpy_array(graph, nodelist=nodes, weight="Type"), index=nodes, columns=nodes
+    )
+
+
+def collect_linked_pairs(active_modules, M, cmat, adj, thresholds, gene_map):
+    """
+    Per-pair table for the undirected iModulon analysis. Gene selection and pair filtering
+    follow analyze_module_coherence_undirected. Adds whether the two genes share a direct
+    edge (either direction) and the mean sign of those edges.
+    """
+    rows = []
+    for target_mod in active_modules:
+        thresh = (
+            thresholds.loc[target_mod, "threshold"]
+            if target_mod in thresholds.index
+            else 0.05
+        )
+        weights = M[target_mod]
+        df_genes = weights[weights.abs() > thresh].to_frame(name="Weight")
+        df_genes["Gene_Name"] = [gene_map.get(str(g), str(g)) for g in df_genes.index]
+        df_genes["Gene_Name"] = df_genes["Gene_Name"].fillna(df_genes.index.to_series())
+
+        valid_genes = [
+            g for g in df_genes["Gene_Name"].unique() if g in cmat.index and g in cmat.columns
+        ]
+        if len(valid_genes) < 2:
+            continue
+
+        mat_values = cmat.loc[valid_genes, valid_genes].to_numpy(dtype=float)
+        row_idx, col_idx = np.triu_indices(len(valid_genes), k=1)
+        v1, v2 = mat_values[row_idx, col_idx], mat_values[col_idx, row_idx]
+        keep = ~(np.isnan(v1) & np.isnan(v2))
+        if not keep.any():
+            continue
+        v1, v2, row_idx, col_idx = v1[keep], v2[keep], row_idx[keep], col_idx[keep]
+
+        edges = adj.reindex(index=valid_genes, columns=valid_genes).fillna(0).to_numpy(dtype=float)
+        e1, e2 = edges[row_idx, col_idx], edges[col_idx, row_idx]
+        n_edges = (e1 != 0).astype(int) + (e2 != 0).astype(int)
+
+        weight_dict = df_genes.set_index("Gene_Name")["Weight"].to_dict()
+        w1 = np.array([weight_dict[valid_genes[r]] for r in row_idx])
+        w2 = np.array([weight_dict[valid_genes[c]] for c in col_idx])
+
+        rows.append(
+            pd.DataFrame(
+                {
+                    "Module": target_mod,
+                    "CohVal_Rep": np.where(
+                        np.isnan(v1), v2, np.where(np.isnan(v2), v1, (v1 + v2) / 2)
+                    ),
+                    "Edge_Sign": np.where(
+                        n_edges > 0, (e1 + e2) / np.maximum(n_edges, 1), np.nan
+                    ),
+                    "Direct_Edge": n_edges > 0,
+                    "Actual_Pos": w1 * w2 > 0,
+                }
+            )
+        )
+    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+
+
+def direct_pair_aurocs(pairs_df):
+    """AUROC of coherence and of the edge sign on directly linked pairs."""
+    if pairs_df.empty:
+        return np.nan, np.nan, 0
+    direct = pairs_df[pairs_df["Direct_Edge"]]
+    if direct["Actual_Pos"].nunique() < 2:
+        return np.nan, np.nan, len(direct)
+    return (
+        roc_auc_score(direct["Actual_Pos"], direct["CohVal_Rep"]),
+        roc_auc_score(direct["Actual_Pos"], direct["Edge_Sign"]),
+        len(direct),
+    )
+
+
+def paired_bootstrap_aurocs(direct_df, n_boot=5000, seed=1):
+    """Resamples the same pairs for both predictors, so the two AUROC distributions are paired."""
+    rng = np.random.default_rng(seed)
+    y = direct_df["Actual_Pos"].to_numpy()
+    coh = direct_df["CohVal_Rep"].to_numpy()
+    edge = direct_df["Edge_Sign"].to_numpy()
+    boot_coh, boot_edge = [], []
+    for _ in range(n_boot):
+        k = rng.integers(0, len(y), len(y))
+        if y[k].all() or (~y[k]).all():
+            continue
+        boot_coh.append(roc_auc_score(y[k], coh[k]))
+        boot_edge.append(roc_auc_score(y[k], edge[k]))
+    return np.array(boot_coh), np.array(boot_edge)
+
+
+def run_direct_link_comparison(
+    active_modules, M, cmat, thresholds, gene_map, wt_topo_path, shuffled_topo_dir, shuffled_cohmat_dir
+):
+    """WT direct-pair table with paired bootstrap, plus direct pairs and AUROCs for each shuffled network."""
+    wt_adj = load_signed_adjacency(wt_topo_path)
+    wt_pairs = collect_linked_pairs(active_modules, M, cmat, wt_adj, thresholds, gene_map)
+    direct_df = wt_pairs[wt_pairs["Direct_Edge"]].reset_index(drop=True)
+    boot_coh, boot_edge = paired_bootstrap_aurocs(direct_df)
+
+    shuffled, shuffled_direct = [], []
+    for coh_path in sorted(Path(shuffled_cohmat_dir).glob("*/*_CohMat.parquet")):
+        rand_name = coh_path.name.replace("_CohMat.parquet", "")
+        topo_path = Path(shuffled_topo_dir) / f"{rand_name}.topo"
+        if not topo_path.exists():
+            continue
+        rand_pairs = collect_linked_pairs(
+            active_modules, M, pd.read_parquet(coh_path), load_signed_adjacency(topo_path),
+            thresholds, gene_map,
+        )
+        auc_coh, auc_edge, n_direct = direct_pair_aurocs(rand_pairs)
+        if not rand_pairs.empty:
+            shuffled_direct.append(rand_pairs[rand_pairs["Direct_Edge"]])
+        shuffled.append(
+            {"Network": rand_name, "AUROC_Coherence": auc_coh, "AUROC_Adjacency": auc_edge, "Direct_Pairs": n_direct}
+        )
+    return direct_df, boot_coh, boot_edge, pd.DataFrame(shuffled), shuffled_direct
 
 
 # =====================================================================
@@ -635,33 +796,50 @@ def plot_volcano_significance_F(plot_df, save_dir):
         linewidth=1.5,
     )
 
-    top_neg_corr = (
-        plot_df[plot_df["Spearman_Rho"] < 0]
-        .sort_values("Spearman_Rho", ascending=True)
-        .head(10)
-    )
+    # Label only the significant iModulons, each beside its point or joined to it by a line
+    sig = plot_df[plot_df["Significance_Category"] != "Not Significant"]
+    label_kw = dict(fontsize=9, va="center")
+    leader = dict(arrowstyle="-", color=NORD_COLORS["gray"], lw=0.8, alpha=0.7, shrinkA=0, shrinkB=5)
+    high = sig[(sig["Spearman_Rho"] > 0) & (sig["-log10(p_value)"] >= 3)]
+    low = sig[(sig["Spearman_Rho"] > 0) & (sig["-log10(p_value)"] < 3)]
+    low_right = low[low["Spearman_Rho"] >= 0.65].sort_values("-log10(p_value)", ascending=False)
+    low_left = low[low["Spearman_Rho"] < 0.65].sort_values("-log10(p_value)", ascending=False)
+    neg = sig[sig["Spearman_Rho"] < 0]
 
-    if not top_neg_corr.empty:
-        y_coords = np.linspace(
-            plot_df["-log10(p_value)"].max() * 0.8,
-            plot_df["-log10(p_value)"].max() * 0.2,
-            len(top_neg_corr),
+    for _, row in high.iterrows():  # well separated: label beside the point
+        plt.annotate(row["Module"], (row["Spearman_Rho"], row["-log10(p_value)"]), xytext=(10, 0),
+                     textcoords="offset points", ha="left", color=NORD_COLORS["dark"], **label_kw)
+    for dy, (_, row) in zip([10, -12], low_left.iterrows()):  # left edge of the cluster: above / below
+        plt.annotate(row["Module"], (row["Spearman_Rho"], row["-log10(p_value)"]), xytext=(0, dy),
+                     textcoords="offset points", ha="center", color=NORD_COLORS["dark"], **label_kw)
+
+    def _segments_cross(p1, p2, p3, p4):
+        orient = lambda a, b, c: (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        return orient(p1, p2, p3) * orient(p1, p2, p4) < 0 and orient(p3, p4, p1) * orient(p3, p4, p2) < 0
+
+    if len(low_right):  # dense right edge: label column with leader lines, kept off the threshold line
+        x_col, n = 0.88, len(low_right)
+        n_up = n - n // 2
+        y_text = list(np.linspace(low_right["-log10(p_value)"].max() + 0.65, p_threshold + 0.55, n_up)) + list(
+            np.linspace(p_threshold - 0.4, p_threshold - 1.0, n // 2)
         )
-        for y, (_, row) in zip(y_coords, top_neg_corr.iterrows()):
-            # Check if this specific module passed the significance threshold
-            is_significant = row["Significance_Category"] != "Not Significant"
-
-            plt.text(
-                -0.4,
-                y,
-                f"{row['Module']}",
-                fontsize=9,
-                color=NORD_COLORS["red"]
-                if is_significant
-                else NORD_COLORS["dark"],  # Applies red conditionally
-                ha="right",
-                va="center",
-            )
+        pts = list(zip(low_right["Spearman_Rho"], low_right["-log10(p_value)"]))
+        names = list(low_right["Module"])
+        order, changed = list(range(n)), True
+        while changed:  # swap neighbouring labels until no leader lines cross
+            changed = False
+            for i in range(n - 1):
+                a, b = order[i], order[i + 1]
+                if _segments_cross(pts[a], (x_col, y_text[i]), pts[b], (x_col, y_text[i + 1])):
+                    order[i], order[i + 1] = b, a
+                    changed = True
+        for yt, k in zip(y_text, order):
+            plt.annotate(names[k], pts[k], xytext=(x_col, yt), ha="left", color=NORD_COLORS["dark"],
+                         arrowprops=leader, **label_kw)
+    for _, row in neg.iterrows():  # significant negatives in red, below the point
+        plt.annotate(row["Module"], (row["Spearman_Rho"], row["-log10(p_value)"]), xytext=(0, -14),
+                     textcoords="offset points", ha="center", color=NORD_COLORS["red"], **label_kw)
+    plt.xlim(plot_df["Spearman_Rho"].min() - 0.08, 1.2)
 
     plt.xlabel(r"Spearman $\rho$")
     plt.ylabel(r"Significance ($-\log_{10}(p\text{-value})$)")
@@ -675,6 +853,116 @@ def plot_volcano_significance_F(plot_df, save_dir):
     plt.savefig(
         os.path.join(save_dir, "Volcano_Spearman.svg"), dpi=300, transparent=True
     )
+    plt.close()
+
+
+def plot_direct_pairs_coherence_vs_adjacency_F(direct_df, boot_coh, boot_edge, shuffled_df, save_dir):
+    """Box plots of direct-pair AUROC: WT (paired bootstrap) and shuffled networks, coherence vs adjacency."""
+
+    def stars(p):
+        return "***" if p <= 0.001 else "**" if p <= 0.01 else "*" if p <= 0.05 else "ns"
+
+    diff = boot_coh - boot_edge
+    p_wt = max((diff <= 0).mean(), 1 / len(diff))
+    sh = shuffled_df[["AUROC_Coherence", "AUROC_Adjacency"]].dropna()
+    p_sh = stats.wilcoxon(sh["AUROC_Coherence"], sh["AUROC_Adjacency"]).pvalue
+
+    groups = [
+        (0.8, boot_edge, NORD_COLORS["orange"], 0.9),
+        (1.2, sh["AUROC_Adjacency"].to_numpy(), NORD_COLORS["orange"], 0.25),
+        (1.8, boot_coh, NORD_COLORS["blue"], 0.9),
+        (2.2, sh["AUROC_Coherence"].to_numpy(), NORD_COLORS["blue"], 0.25),
+    ]
+    rng = np.random.default_rng(0)
+    fig, ax = plt.subplots(figsize=(4.8, 4.6))
+    ax.axhline(0.5, color=NORD_COLORS["gray"], linestyle="--", linewidth=1.5, zorder=0)
+    for pos, vals, color, alpha in groups:
+        bp = ax.boxplot(
+            vals, positions=[pos], widths=0.22, patch_artist=True, showfliers=False,
+            medianprops=dict(color=NORD_COLORS["dark"], linewidth=2),
+            whiskerprops=dict(color=NORD_COLORS["dark"], linewidth=1.5),
+            capprops=dict(color=NORD_COLORS["dark"], linewidth=1.5),
+            boxprops=dict(edgecolor=NORD_COLORS["dark"], linewidth=1.5),
+        )
+        bp["boxes"][0].set_facecolor(matplotlib.colors.to_rgba(color, alpha))
+        if alpha < 0.5:  # shuffled networks: one point per network
+            ax.scatter(pos + rng.uniform(-0.06, 0.06, len(vals)), vals, s=14,
+                       color=NORD_COLORS["gray"], alpha=0.5, linewidth=0, zorder=3)
+
+    # median AUROC above each WT box
+    for pos, vals in [(0.8, boot_edge), (1.8, boot_coh)]:
+        q1, q3 = np.percentile(vals, [25, 75])
+        whisker_top = vals[vals <= q3 + 1.5 * (q3 - q1)].max()
+        ax.text(pos, whisker_top + 0.012, f"{np.median(vals):.2f}", ha="center", va="bottom")
+
+    top, bot = 0.95, 0.27
+    ax.plot([0.8, 0.8, 1.8, 1.8], [top - 0.015, top, top, top - 0.015], color=NORD_COLORS["dark"], linewidth=1.5)
+    ax.text(1.3, top + 0.005, stars(p_wt), ha="center", va="bottom")
+    ax.plot([1.2, 1.2, 2.2, 2.2], [bot + 0.015, bot, bot, bot + 0.015], color=NORD_COLORS["dark"], linewidth=1.5)
+    ax.text(1.7, bot - 0.008, stars(p_sh), ha="center", va="top")
+
+    ax.set_xticks([1, 2], ["Adjacency\nmatrix", "Coherence\nmatrix"])
+    ax.set_xlim(0.5, 2.5)
+    ax.set_ylim(0.15, 1.02)
+    ax.set_ylabel("AUROC")
+    ax.legend(
+        handles=[
+            Patch(facecolor=matplotlib.colors.to_rgba(NORD_COLORS["gray"], 0.75), edgecolor=NORD_COLORS["dark"], label="WT network"),
+            Patch(facecolor=matplotlib.colors.to_rgba(NORD_COLORS["gray"], 0.2), edgecolor=NORD_COLORS["dark"], label=f"Shuffled (n = {len(sh)})"),
+        ],
+        loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=2, fontsize=11, frameon=True,
+        edgecolor=NORD_COLORS["gray"], framealpha=1.0, fancybox=False,
+    )
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, "DirectPairs_Coherence_vs_Adjacency.png"), dpi=300, transparent=True)
+    plt.savefig(os.path.join(save_dir, "DirectPairs_Coherence_vs_Adjacency.svg"), dpi=300, transparent=True)
+    plt.close()
+
+    print(f"Direct pairs: {len(direct_df)} | WT AUROC coherence {np.median(boot_coh):.3f}, adjacency {np.median(boot_edge):.3f}")
+    print(f"Paired bootstrap difference {np.median(diff):.3f} (95% CI {np.percentile(diff, 2.5):.3f} to {np.percentile(diff, 97.5):.3f}), p = {p_wt:.2e}")
+    print(f"Shuffled networks: {len(sh)} | median AUROC coherence {sh['AUROC_Coherence'].median():.3f}, adjacency {sh['AUROC_Adjacency'].median():.3f}, Wilcoxon p = {p_sh:.3f}")
+
+
+def plot_direct_pairs_roc_F(direct_df, shuffled_direct, save_dir):
+    """ROC curves on directly linked pairs: WT network (dark) and mean over shuffled networks (light)."""
+    fpr_grid = np.linspace(0, 1, 101)
+
+    def mean_shuffled_roc(score_col):
+        tprs, aucs = [], []
+        for d in shuffled_direct:
+            if d["Actual_Pos"].nunique() < 2:
+                continue
+            fpr, tpr, _ = roc_curve(d["Actual_Pos"], d[score_col])
+            tprs.append(np.interp(fpr_grid, fpr, tpr))
+            aucs.append(roc_auc_score(d["Actual_Pos"], d[score_col]))
+        tpr_mean = np.mean(tprs, axis=0)
+        tpr_mean[0] = 0.0
+        return tpr_mean, np.median(aucs)
+
+    fig, ax = plt.subplots(figsize=(4.8, 4.6))
+    ax.plot([0, 1], [0, 1], color=NORD_COLORS["gray"], linestyle="--", linewidth=1.5)
+    for score_col, label, color in [
+        ("Edge_Sign", "Adjacency", NORD_COLORS["orange"]),
+        ("CohVal_Rep", "Coherence", NORD_COLORS["blue"]),
+    ]:
+        fpr, tpr, _ = roc_curve(direct_df["Actual_Pos"], direct_df[score_col])
+        auc_wt = roc_auc_score(direct_df["Actual_Pos"], direct_df[score_col])
+        ax.plot(fpr, tpr, color=color, linewidth=2.5, label=f"{label}, WT ({auc_wt:.2f})")
+    for score_col, label, color in [
+        ("Edge_Sign", "Adjacency", NORD_COLORS["orange"]),
+        ("CohVal_Rep", "Coherence", NORD_COLORS["blue"]),
+    ]:
+        tpr_mean, auc_sh = mean_shuffled_roc(score_col)
+        ax.plot(fpr_grid, tpr_mean, color=color, alpha=0.35, linewidth=2.5, label=f"{label}, shuffled ({auc_sh:.2f})")
+
+    ax.set_xlim(-0.02, 1.02)
+    ax.set_ylim(-0.02, 1.02)
+    ax.set_xlabel("False positive rate")
+    ax.set_ylabel("True positive rate")
+    ax.legend(loc="lower right", fontsize=10, frameon=True, edgecolor=NORD_COLORS["gray"], framealpha=1.0, fancybox=False)
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, "DirectPairs_ROC.png"), dpi=300, transparent=True)
+    plt.savefig(os.path.join(save_dir, "DirectPairs_ROC.svg"), dpi=300, transparent=True)
     plt.close()
 
 
@@ -767,3 +1055,23 @@ if __name__ == "__main__":
 
     # Step 4: Draw and export decoupled thematic plotting arrays
     generate_plots_F(df=results_df, save_dir=combined_plot_dir)
+
+    # Step 5: Directly linked pairs - coherence vs adjacency, with shuffled networks as baseline
+    wt_topo_path = "./AbasyTOPOS_Targeted/511145_v2022_sRDB22_eStrong_regNetwork_Strong.topo"
+    shuffled_base = Path(
+        "./WTvsShuffledAnalysis_AbasyNets_Targeted/511145_v2022_sRDB22_eStrong_regNetwork_Strong"
+    )
+    direct_df, boot_coh, boot_edge, shuffled_df, shuffled_direct = run_direct_link_comparison(
+        active_modules=active_modules,
+        M=M,
+        cmat=cmat,
+        thresholds=thresholds,
+        gene_map=gene_map,
+        wt_topo_path=wt_topo_path,
+        shuffled_topo_dir=shuffled_base / "Shuffled_Networks",
+        shuffled_cohmat_dir=shuffled_base / "Shuffled_CohMats",
+    )
+    plot_direct_pairs_coherence_vs_adjacency_F(
+        direct_df, boot_coh, boot_edge, shuffled_df, combined_plot_dir
+    )
+    # plot_direct_pairs_roc_F(direct_df, shuffled_direct, combined_plot_dir)
