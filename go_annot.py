@@ -771,7 +771,7 @@ def plot_lollipop(ranked_terms, output_dir):
             fontweight="bold",
         )
         ax.set_xlabel(
-            "Combined Score\n(Fold Enrichment x $-\log_{10}(\mathrm{Population\ Ratio})$)"
+            "Combined Score\n(Fold Enrichment x $-\ln(\mathrm{Population\ Ratio})$)"
             if level == "Output"
             else ""
         )
@@ -935,7 +935,7 @@ def plot_lollipop_split_F(ranked_terms, output_dir):
             ax.set_visible(False)
 
     axes1[-1].set_xlabel(
-        "Combined Score\n(Fold Enrichment x $-\\log_{10}(\\mathrm{Population\\ Ratio})$)"
+        "Combined Score\n(Fold Enrichment x $-\\ln(\\mathrm{Population\\ Ratio})$)"
     )
     fig1.legend(
         handles=legend_elements,
@@ -960,7 +960,7 @@ def plot_lollipop_split_F(ranked_terms, output_dir):
         )
         draw_lollipop_axis(ax2, "Output", plot_data["Output"])
         ax2.set_xlabel(
-            "Combined Score\n(Fold Enrichment x $-\\log_{10}(\\mathrm{Population\\ Ratio})$)"
+            "Combined Score\n(Fold Enrichment x $-\\ln(\\mathrm{Population\\ Ratio})$)"
         )
         fig2.legend(
             handles=legend_elements,
@@ -1024,7 +1024,7 @@ def plot_study_vs_pop_ratio_F(final_enrichment_df, output_dir):
     ax.set_ylim(-0.01, 1.01)
     ax.set_xlabel("Study Ratio")
     ax.set_ylabel("Population Ratio")
-    ax.set_title("Study Ratio vs Population Ratio (Top 200 Ranked GO Terms)", pad=12)
+    ax.set_title("Study Ratio vs Population Ratio (All Significant GO Terms)", pad=12)
 
     for spine in ax.spines.values():
         spine.set_visible(True)
@@ -1155,16 +1155,16 @@ def plot_fold_enrichment_distribution_F(final_enrichment_df, output_dir):
 
 if __name__ == "__main__":
     # 1. Define Execution Directories
-    absy_dir = Path("../V2_StructCoh/AbasyCohResults_Targeted/")
-    gene_info_dir = Path("../V2_StructCoh/AbasyNets/")
-    topos_dir = Path("../V2_StructCoh/AbasyTOPOS_Targeted/")
+    absy_dir = Path("../V3_StructCoh/AbasyCohResults_Targeted/")
+    gene_info_dir = Path("../V3_StructCoh/AbasyNets/")
+    topos_dir = Path("../V3_StructCoh/AbasyTOPOS_Targeted/")
 
-    plots_dir = Path("../V2_StructCoh/GRN_Plots/Fig7/")
+    plots_dir = Path("../V3_StructCoh/GRN_Plots/Fig7/")
     plots_dir.mkdir(exist_ok=True, parents=True)
 
     # Note: For actual execution, ensure go.obo exists in the specified path
     try:
-        go_ontology = GODag(Path("../V2_StructCoh/GOInfo_Targeted/go.obo"))
+        go_ontology = GODag(Path("../V3_StructCoh/GOInfo_Targeted/go.obo"))
     except Exception as e:
         print(f"Warning: Could not load GO Ontology. {e}")
         go_ontology = None

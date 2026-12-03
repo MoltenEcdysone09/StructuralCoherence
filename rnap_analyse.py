@@ -229,7 +229,7 @@ def analyze_and_plot_rnap_F(data_dir, regdb_dir, plot_dir):
         spine.set_linewidth(2.0)
 
     ax.set_xlabel("|Incoming Coherence|")
-    ax.set_ylabel(r"|$\log_{10}$(Fold Change)|")
+    ax.set_ylabel(r"|$\log_{2}$(Fold Change)|")
 
     handles, _ = ax.get_legend_handles_labels()
 
@@ -265,9 +265,10 @@ if __name__ == "__main__":
     # Specify the directories
     base_data_dir = Path("./lf2c_rnap/")
     output_plot_dir = Path("./iModulon_Plots/Fig11/")
-    regulondb_dir = Path(
-        "./AbasyCohResults_Targeted/511145_v2022_sRDB22_eStrong_regNetwork_Strong/"
-    )
+    # regulondb_dir = Path(
+    #     "./AbasyCohResults_Targeted/511145_v2022_sRDB22_eStrong_regNetwork_Strong/"
+    # )
+    regulondb_dir = Path("./GOInfo_Targeted/")
 
     # Run the analysis and plotting
     analyze_and_plot_rnap_F(

@@ -1630,7 +1630,7 @@ def plot_coherence_vs_susceptibility_correlation_10x_F(
 
         # Formatting Aesthetics
         ax.set_ylim(-1.1, 1.1)
-        ax.set_xlabel(r"$\Delta |C_{\mathrm{struct}}|$")
+        ax.set_xlabel(r"$|\Delta C_{\mathrm{struct}}|$")
         ax.set_ylabel(clean_ylabel)
         ax.set_title(
             f"Structural Delta vs Susceptibility Profile 10x | {net_type}", pad=15
